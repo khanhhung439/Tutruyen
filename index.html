@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="vi"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tủ truyện dịch</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef2ee;--card:#fff;--ink:#1c2a26;--line:#b9c7c0;--acc:#1f6f5c}
+@media(prefers-color-scheme:dark){:root{--bg:#14201d;--card:#1d2b27;--ink:#dde7e2;--line:#3a4d46;--acc:#5fbfa3}}
+body{margin:0 auto;max-width:42rem;padding:14px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1,h2{font-family:serif;margin:.4em 0}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:9px;max-width:100%;box-sizing:border-box}
+button{color:var(--acc);font-weight:600}
+input:not([type=file]),textarea,select{width:100%;margin:4px 0}
+.book{display:block;width:100%;text-align:left;margin:6px 0;border-left:8px solid var(--acc)}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+#text{white-space:pre-wrap;font:19px/1.8 serif}
+#status{position:sticky;bottom:0;background:var(--bg);padding:6px 0}
+[hidden]{display:none!important}
+</style></head><body>
+
+<section id="home">
+<h1>Tủ truyện dịch</h1>
+<div id="list"></div>
+<p><label>Thêm truyện (file TXT tiếng Trung)<br><input type="file" id="add" accept=".txt"></label></p>
+<details><summary>Cài đặt và sao lưu</summary>
+<label>API key OpenRouter<input id="key" type="password" autocomplete="off"></label>
+<label>Tên model<input id="model"></label>
+<div class="row"><button id="backup">Sao lưu</button><label>Khôi phục từ file: <input type="file" id="restore" accept=".json"></label></div>
+</details>
+</section>
+
+<section id="book" hidden>
+<button id="back">Về tủ truyện</button>
+<h2 id="title"></h2>
+<select id="pick"></select>
+<div class="row"><button id="prev">Chương trước</button><button id="next">Chương sau</button></div>
+<div class="row"><button id="go">Dịch 5 chương từ đây</button><button id="redo">Dịch lại chương này</button><button id="stop">Dừng</button></div>
+<details><summary>Bảng tên và xưng hô</summary>
+<textarea id="gloss" rows="6" placeholder="林动 = Lâm Động (nam chính)&#10;Lâm Động với Lăng Thanh Trúc xưng anh, em"></textarea>
+<button id="del">Xóa truyện này</button></details>
+<div id="text"></div>
+<div class="row"><button id="next2">Chương sau</button></div>
+</section>
+<div id="status" role="status"></div>
+
+<script>
+const $=id=>document.getElementById(id);
+let db,book,busy=false,stop=false;
+const say=t=>$('status').textContent=t;
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const store=(n,m='readonly')=>db.transaction(n,m).objectStore(n);
+const put=(n,v)=>req(store(n,'readwrite').put(v));
+const chap=i=>req(store('ch').get([book.id,i]));
+
+$('key').value=localStorage.key_or||'';
+$('model').value=localStorage.model||'deepseek/deepseek-v4.1-flash-1214';
+$('key').onchange=e=>localStorage.key_or=e.target.value.trim();
+$('model').onchange=e=>localStorage.model=e.target.value.trim();
+
+async function home(){
+  book=null;$('book').hidden=true;$('home').hidden=false;
+  const books=await req(store('books').getAll());
+  $('list').replaceChildren(...books.map(b=>{
+    const el=document.createElement('button');el.className='book';
+    el.textContent=`${b.title} (đang ở ${b.pos+1}/${b.names.length})`;
+    el.onclick=()=>open(b);return el;
+  }));
+  if(!books.length)$('list').textContent='Chưa có truyện. Chọn file TXT bên dưới để bắt đầu.';
+}
+
+function split(text){
+  text=text.replace(/\r/g,'');
+  const re=/^[ \t\u3000]*第[0-9０-９零一二三四五六七八九十百千万两〇 ]+[章回节][^\n]{0,40}$/gm;
+  const marks=[...text.matchAll(re)].map(m=>m.index);
+  if(marks.length<2)return pieces(text,3000).map((raw,i)=>({name:'Phần '+(i+1),raw}));
+  if(text.slice(0,marks[0]).trim())marks.unshift(0);
+  return marks.map((s,i)=>{const raw=text.slice(s,marks[i+1]).trim();return{name:raw.split('\n')[0].trim().slice(0,50),raw}});
+}
+function pieces(text,max){
+  const out=[];let cur='';
+  for(const line of text.split('\n')){
+    for(let i=0;i<line.length||i===0;i+=max){
+      const part=line.slice(i,i+max);
+      if(cur&&cur.length+part.length>max){out.push(cur);cur=''}
+      cur+=part+'\n';
+    }
+  }
+  if(cur.trim())out.push(cur);return out;
+}
+
+$('add').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;say('Đang tách chương...');
+  try{
+    const buf=await f.arrayBuffer();let text;
+    const head=new Uint8Array(buf,0,Math.min(2,buf.byteLength));
+    if(head[0]===255&&head[1]===254)text=new TextDecoder('utf-16le').decode(buf);
+    else try{text=new TextDecoder('utf-8',{fatal:true}).decode(buf)}
+    catch{text=new TextDecoder('gb18030').decode(buf)}
+    const list=split(text),id=Date.now();
+    const t=db.transaction(['books','ch'],'readwrite');
+    list.forEach((c,i)=>t.objectStore('ch').put({id,i,raw:c.raw,vi:''}));
+    t.objectStore('books').put({id,title:f.name.replace(/\.txt$/i,''),names:list.map(c=>c.name),pos:0,gloss:''});
+    t.oncomplete=()=>{say(`Đã thêm ${list.length} chương.`);home()};
+    t.onabort=()=>say('Không lưu được. Kiểm tra dung lượng máy.');
+    navigator.storage?.persist?.();
+  }catch(err){say('Không đọc được file: '+err.message)}
+  e.target.value='';
+};
+
+async function open(b){
+  book=b;$('home').hidden=true;$('book').hidden=false;
+  $('title').textContent=b.title;$('gloss').value=b.gloss;
+  $('pick').replaceChildren(...b.names.map((n,i)=>new Option(n,i)));
+  show(b.pos);
+}
+async function show(i){
+  const b=book;i=Math.max(0,Math.min(i,b.names.length-1));
+  b.pos=i;await put('books',b);$('pick').value=i;
+  const c=await chap(i);
+  if(book===b&&b.pos===i)$('text').textContent=c.vi||'(Chưa dịch)\n\n'+c.raw;
+}
+
+const SYSTEM=`You are a literary translator from Chinese to Vietnamese web novels.
+Before translating, silently map who is speaking to whom, their relationship, and the tone.
+Write natural, fluent Vietnamese. Use Sino-Vietnamese names. Keep pronouns and honorifics consistent (e.g. anh-em for romantic pairs, tớ-cậu for same-age friends, proper registers for xianxia and imperial settings).
+Follow the glossary exactly. Translate everything; never summarize or skip. Output only the translation.`;
+
+async function ask(user){
+  const r=await fetch('https://openrouter.ai/api/v1/chat/completions',{method:'POST',
+    headers:{Authorization:'Bearer '+$('key').value.trim(),'Content-Type':'application/json'},
+    body:JSON.stringify({model:$('model').value.trim(),max_tokens:16000,messages:[{role:'system',content:SYSTEM},{role:'user',content:user}]})});
+  const d=await r.json();
+  if(!r.ok||d.error)throw Error(d.error?.message||r.status);
+  const ch=d.choices[0];
+  if(ch.finish_reason==='length')throw Error('Bản dịch bị cắt giữa chừng, chưa lưu.');
+  if(!ch.message.content)throw Error('Model trả về rỗng, hãy thử lại.');
+  return ch.message.content.trim();
+}
+
+async function translate(from,count,force){
+  if(busy)return say('Đang dịch, chờ hoặc bấm Dừng.');
+  if(!$('key').value)return say('Chưa có API key. Về tủ truyện, mở Cài đặt.');
+  busy=true;stop=false;const b=book;
+  try{
+    for(let i=from;i<Math.min(from+count,b.names.length)&&!stop;i++){
+      const c=await req(store('ch').get([b.id,i]));
+      if(c.vi&&!force)continue;
+      let tail=i?((await req(store('ch').get([b.id,i-1])))?.vi||'').slice(-600):'';
+      const parts=pieces(c.raw,3000),out=[];
+      for(let p=0;p<parts.length;p++){
+        if(stop)throw Error('Đã dừng, chương đang dở chưa lưu.');
+        say(`Đang dịch ${b.names[i]} (${p+1}/${parts.length})...`);
+        const vi=await ask(`Novel: ${b.title}\nGlossary:\n${b.gloss}\n\nPrevious translation (context only, do not repeat):\n${tail}\n\nTranslate:\n${parts[p]}`);
+        out.push(vi);tail=vi.slice(-600);
+      }
+      c.vi=out.join('\n\n');await put('ch',c);
+      if(book===b&&b.pos===i)show(i);
+    }
+    say('Xong.');
+  }catch(err){say('Lỗi: '+err.message)}
+  busy=false;
+}
+
+$('go').onclick=()=>translate(book.pos,5);
+$('redo').onclick=()=>translate(book.pos,1,true);
+$('stop').onclick=()=>stop=true;
+$('back').onclick=home;
+$('pick').onchange=e=>show(+e.target.value);
+$('prev').onclick=()=>show(book.pos-1);
+$('next').onclick=$('next2').onclick=()=>{show(book.pos+1);scrollTo(0,0)};
+$('gloss').onchange=e=>{book.gloss=e.target.value;put('books',book)};
+$('del').onclick=async()=>{
+  if(busy)return say('Đang dịch, bấm Dừng trước.');
+  if(!confirm('Xóa truyện và toàn bộ bản dịch?'))return;
+  await req(store('ch','readwrite').delete(IDBKeyRange.bound([book.id,0],[book.id,1e9])));
+  await req(store('books','readwrite').delete(book.id));home();
+};
+
+$('backup').onclick=async()=>{
+  say('Đang tạo file sao lưu...');
+  const data={books:await req(store('books').getAll()),ch:await req(store('ch').getAll())};
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
+  a.download='tu-truyen-'+new Date().toISOString().slice(0,10)+'.json';a.click();
+  say('Đã tải file sao lưu. Hãy cất lên Google Drive.');
+};
+$('restore').onchange=async e=>{
+  try{
+    const data=JSON.parse(await e.target.files[0].text());
+    const t=db.transaction(['books','ch'],'readwrite');
+    data.books.forEach(x=>t.objectStore('books').put(x));
+    data.ch.forEach(x=>t.objectStore('ch').put(x));
+    t.oncomplete=()=>{say('Đã khôi phục.');home()};
+  }catch{say('File sao lưu không hợp lệ.')}
+  e.target.value='';
+};
+
+const o=indexedDB.open('tutruyen',1);
+o.onupgradeneeded=()=>{o.result.createObjectStore('books',{keyPath:'id'});o.result.createObjectStore('ch',{keyPath:['id','i']})};
+o.onsuccess=()=>{db=o.result;home()};
+o.onerror=()=>say('Trình duyệt không cho lưu dữ liệu. Đừng dùng tab ẩn danh.');
+</script>
+</body></html>
